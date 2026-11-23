@@ -3,19 +3,25 @@ import { join } from "node:path";
 
 import { expect, it, vi } from "vitest";
 
-import { ArtifactFileSource } from "./ArtifactFileSource.js";
-import { assertArtifactReadActive } from "./ArtifactFileOperation.js";
+import { assertArtifactReadActive } from "../resources/ArtifactFileOperation.js";
 import { NtfsMftArtifactReader } from "./NtfsMftArtifactReader.js";
 
-import { MFT_DEFAULT_RECORD_BYTES } from "../domain/windows/ntfsMft.js";
 import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
+import { awaitAcknowledgement } from "../../tests/fixtures/lifecycleAcknowledgement.js";
+import { phaseGate } from "../../tests/support/lifecycleHarness.js";
+
+// The constructed FILE records intentionally use the 1024-byte default.
+const MFT_DEFAULT_RECORD_BYTES = 1024;
+import { linkedMftFixture } from "../../tests/fixtures/ntfsMftExtension.js";
 import { scanCanonicalArtifactInventory } from "../../tests/fixtures/artifactInventory.js";
+import { ArtifactFileSource } from "../resources/index.js";
 
 /** A 1 KiB FILE record whose update sequence array covers both sectors. */
 const recordBytes = (options: {
   readonly sequenceNumber?: number;
   readonly flags?: number;
   readonly index?: number;
+  readonly name?: string;
 }): Buffer => {
   const record = Buffer.alloc(MFT_DEFAULT_RECORD_BYTES);
   record.write("FILE", 0, "latin1");
@@ -30,8 +36,22 @@ const recordBytes = (options: {
   record.writeUInt32LE(options.index ?? 0, 44);
   record.writeUInt16LE(56, 20);
   record.writeUInt16LE(options.flags ?? 0x0001, 22);
-  record.writeUInt32LE(64, 24);
-  record.writeUInt32LE(0xffff_ffff, 56);
+  const attribute = 56;
+  let end = attribute;
+  if (options.name !== undefined) {
+    const valueBytes = 66 + Buffer.byteLength(options.name, "utf16le");
+    const length = Math.ceil((24 + valueBytes) / 8) * 8;
+    record.writeUInt32LE(0x30, attribute);
+    record.writeUInt32LE(length, attribute + 4);
+    record.writeUInt32LE(valueBytes, attribute + 16);
+    record.writeUInt16LE(24, attribute + 20);
+    const value = attribute + 24;
+    record.writeUInt8(options.name.length, value + 64);
+    record.write(options.name, value + 66, "utf16le");
+    end += length;
+  }
+  record.writeUInt32LE(end + 8, 24);
+  record.writeUInt32LE(0xffff_ffff, end);
   record.writeUInt32LE(MFT_DEFAULT_RECORD_BYTES, 28);
   record.writeUInt16LE(sequenceNumber, 510);
   record.writeUInt16LE(sequenceNumber, 1022);
@@ -50,13 +70,20 @@ it("reports a $MFT stream's record headers as the root occurrence", async () => 
     await writeMft(
       "$MFT",
       Buffer.concat([
-        recordBytes({}),
+        recordBytes({ name: "sample" }),
         recordBytes({ flags: 0x0003, index: 1 }),
       ]),
     ),
   );
   expect(inventory.manifest.root_format).toBe("ntfs-mft");
   expect(inventory.coverage.status).toBe("complete");
+  const limitations = inventory.limitations.join(" ");
+  expect(limitations).not.toMatch(
+    /attributes, filenames.*not decoded|no path, file size/iu,
+  );
+  expect(limitations).toContain(
+    "Nonresident list values and file contents are not recovered",
+  );
   // A record stream declares no members, so the root is its whole inventory.
   expect(inventory.occurrences.map((row) => row.logical_path)).toEqual(["."]);
   expect(inventory.occurrences[0]).toMatchObject({
@@ -70,6 +97,15 @@ it("reports a $MFT stream's record headers as the root occurrence", async () => 
       extension_record_count: 0,
       fixup_mismatch_count: 0,
       fixup_unverified_record_count: 0,
+      record_headers: [
+        {
+          fileNames: [{ name: "sample" }],
+          attributes: [{ type: 0x30, storage: { kind: "resident" } }],
+        },
+        {},
+      ],
+      file_name_count: 1,
+      file_name_incomplete_record_count: 0,
       truncated_tail_bytes: 0,
     },
   });
@@ -180,7 +216,7 @@ it("retries a shared preparation cancelled by another traversal", async () => {
     const cancelledResult = expect(cancelled).rejects.toMatchObject({
       reason: "cancelled",
     });
-    await started;
+    await awaitAcknowledgement(started, cancelled, "NTFS traversal read");
     const other = reader.entries()[Symbol.asyncIterator]().next();
     controller.abort("cancelled first traversal");
     await cancelledResult;
@@ -189,6 +225,22 @@ it("retries a shared preparation cancelled by another traversal", async () => {
   } finally {
     controller.abort();
     spy.mockRestore();
+    await reader.close();
+  }
+});
+
+it("reports cancellation during MFT coverage", async () => {
+  const path = await writeMft("$MFT", recordBytes({}));
+  const reader = new NtfsMftArtifactReader(path);
+  const controller = new AbortController();
+  try {
+    const entries = reader
+      .entries(controller.signal, {
+        onCoverage: () => controller.abort(),
+      })
+      [Symbol.asyncIterator]();
+    await expect(entries.next()).rejects.toMatchObject({ reason: "cancelled" });
+  } finally {
     await reader.close();
   }
 });
@@ -206,6 +258,72 @@ it("revalidates the source before reusing a completed header inventory", async (
       reader.entries()[Symbol.asyncIterator]().next(),
     ).rejects.toMatchObject({ reason: "integrity" });
   } finally {
+    await reader.close();
+  }
+});
+
+it("delivers acquired extension metadata through the canonical inventory schema", async () => {
+  const inventory = await scanCanonicalArtifactInventory(
+    await writeMft("linked", linkedMftFixture()),
+  );
+  expect(inventory.occurrences[0]).toMatchObject({
+    artifact_format: "ntfs-mft",
+    format_metadata: {
+      record_count: 2,
+      extension_record_count: 1,
+      file_name_count: 2,
+      record_headers: [
+        {
+          index: 0,
+          fileNames: [{ name: "local" }],
+          attributeListResolution: {
+            coverage: "complete",
+            references: [
+              { result: { kind: "resolved", attributeFileOffset: 1080 } },
+            ],
+            linkedFileNames: [{ name: "linked", fileOffset: 1104 }],
+          },
+        },
+        {
+          index: 1,
+          baseRecordReference: { recordNumber: 0, sequenceNumber: 2 },
+          fileNames: [{ name: "linked" }],
+        },
+      ],
+    },
+  });
+});
+
+it("does not finish a traversal when close begins during final source verification", async () => {
+  const reader = new NtfsMftArtifactReader(
+    await writeMft("$MFT", recordBytes({})),
+  );
+  const read = ArtifactFileSource.prototype.read;
+  let calls = 0;
+  const closeRead = phaseGate();
+  const spy = vi
+    .spyOn(ArtifactFileSource.prototype, "read")
+    .mockImplementation(async function (this: ArtifactFileSource, signal) {
+      const result = await read.call(this, signal);
+      if (++calls === 2) {
+        await closeRead.hold();
+      }
+      return result;
+    });
+  try {
+    const traversal = reader.entries()[Symbol.asyncIterator]().next();
+    const rejected = expect(traversal).rejects.toMatchObject({
+      reason: "unavailable",
+    });
+    await closeRead.reached(traversal, "NTFS close read");
+    const closing = reader.close();
+    closeRead.release();
+    await rejected;
+    await closing;
+    expect(calls).toBe(2);
+  } finally {
+    closeRead.release();
+    spy.mockRestore();
     await reader.close();
   }
 });
